@@ -1,0 +1,151 @@
+name: rpa-release
+
+# Builds Discord.Net.Rest from an upstream release with the patches of this branch applied, and publishes the package
+# as a release of this repository (rpa-<tag>), once per upstream release. A patch that no longer applies opens an issue
+# and publishes nothing. Upstream code is never pushed here: a release names the upstream commit and the patches.
+
+on:
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream release tag to build (default, the latest release)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rpa-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: discord-net/Discord.Net
+  # The SDK image the bot builds with, pinned by digest.
+  SDK_IMAGE: mcr.microsoft.com/dotnet/sdk:11.0.100@sha256:df45bb838cf806ad4436aac1bf2246187824dd6b87c7c6d08b35238a33a57112
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write # the release and its tag, and the keep-alive commit
+      issues: write # a patch that no longer applies
+    steps:
+      - name: Check out the patches
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          path: rpa
+
+      - name: Choose the upstream release
+        id: choose
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${REQUESTED_TAG:-}"
+          if [ -z "$tag" ]; then tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name); fi
+          if ! [[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "Unexpected upstream tag: $tag"; exit 1; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "rpa-$tag" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "built=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "built=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Keep the scheduled check alive
+        # GitHub turns off the schedule of a public repository after 60 days without activity.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/rpa" --jq .object.sha)
+          last=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$head" --jq .committer.date)
+          if [ $(( $(date +%s) - $(date -d "$last" +%s) )) -gt $(( 45 * 86400 )) ]; then
+            tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$head" --jq .tree.sha)
+            commit=$(gh api "repos/$GITHUB_REPOSITORY/git/commits" -f message="Keep the scheduled check alive" \
+              -f tree="$tree" -f "parents[]=$head" --jq .sha)
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/rpa" -f sha="$commit" > /dev/null
+          fi
+
+      - name: Fetch the upstream release
+        if: steps.choose.outputs.built == 'false'
+        id: fetch
+        env:
+          TAG: ${{ steps.choose.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 --branch "$TAG" "https://github.com/$UPSTREAM" upstream
+          echo "commit=$(git -C upstream rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Apply the patches
+        if: steps.choose.outputs.built == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.choose.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for patch in rpa/patches/*.patch; do
+            if ! git -C upstream apply --check "../$patch"; then
+              title="Patch $(basename "$patch") no longer applies to $TAG"
+              if [ -z "$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[].number')" ]; then
+                gh issue create -R "$GITHUB_REPOSITORY" --title "$title" \
+                  --body "Upstream $TAG changed what the patch touches. Nothing was published: rebase the patch on $TAG (or drop it if upstream fixed the same thing)."
+              fi
+              exit 1
+            fi
+            git -C upstream apply "../$patch"
+          done
+
+      - name: Build the package
+        if: steps.choose.outputs.built == 'false'
+        env:
+          TAG: ${{ steps.choose.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # The version of this package alone: Discord.Net.Core keeps the upstream one, from nuget.org.
+          cat > upstream/src/Discord.Net.Rest/Directory.Build.props <<'EOF'
+          <Project>
+            <PropertyGroup Condition=" '$(RpaRestVersion)' != '' ">
+              <Version>$(RpaRestVersion)</Version>
+            </PropertyGroup>
+          </Project>
+          EOF
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/upstream:/src" -w /src -e HOME=/tmp \
+            -e DOTNET_CLI_TELEMETRY_OPTOUT=1 -e DOTNET_NOLOGO=1 "$SDK_IMAGE" \
+            dotnet pack src/Discord.Net.Rest/Discord.Net.Rest.csproj --configuration Release \
+              -p:IsTagBuild=true -p:ContinuousIntegrationBuild=true -p:RpaRestVersion="$TAG.1" --output /src/out
+          test -f "upstream/out/Discord.Net.Rest.$TAG.1.nupkg"
+
+      - name: Publish the release
+        if: steps.choose.outputs.built == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.choose.outputs.tag }}
+          COMMIT: ${{ steps.fetch.outputs.commit }}
+        run: |
+          set -euo pipefail
+          cd upstream/out
+          sha256sum "Discord.Net.Rest.$TAG.1.nupkg" > SHA256SUMS
+          {
+            echo "Discord.Net.Rest $TAG.1: upstream $UPSTREAM $TAG (commit $COMMIT) with the patches of this repository applied."
+            echo
+            echo "Patches (SHA-256):"
+            echo '```'
+            (cd "$GITHUB_WORKSPACE/rpa/patches" && sha256sum *.patch)
+            echo '```'
+            echo
+            echo "Built with $SDK_IMAGE."
+            echo
+            echo "Package (SHA-256):"
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } > notes.md
+          gh release create "rpa-$TAG" -R "$GITHUB_REPOSITORY" --target rpa \
+            --title "Discord.Net.Rest $TAG.1 (rustplus-ascended)" --notes-file notes.md \
+            "Discord.Net.Rest.$TAG.1.nupkg" SHA256SUMS

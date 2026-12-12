@@ -1,0 +1,30 @@
+From f97e46d19e86e80929ab6dafc3dabc81072e2bb0 Mon Sep 17 00:00:00 2001
+From: nachogrxdev <36232789+nachogrxdev@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 16:05:14 +0100
+Subject: [PATCH] Interpret the endpoint expression of each REST request
+ instead of compiling it
+
+Each request builds a new expression (a closure over its ids), so a compiled delegate is used once: compiling
+emits and JITs a dynamic method every time. Interpreting it gives the same string without emitting anything.
+---
+ src/Discord.Net.Rest/DiscordRestApiClient.cs | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/Discord.Net.Rest/DiscordRestApiClient.cs b/src/Discord.Net.Rest/DiscordRestApiClient.cs
+index 1d399de6a..3f0fb88c8 100644
+--- a/src/Discord.Net.Rest/DiscordRestApiClient.cs
++++ b/src/Discord.Net.Rest/DiscordRestApiClient.cs
+@@ -2919,7 +2919,9 @@ namespace Discord.API
+ 
+         private static string GetEndpoint(Expression<Func<string>> endpointExpr)
+         {
+-            return endpointExpr.Compile()();
++            // rustplus-ascended: interpreted, not compiled. Each request builds a new expression (a closure over its ids), so a
++            // compiled delegate is used once: compiling it emits and JITs a dynamic method every time, interpreting it does not.
++            return endpointExpr.Compile(preferInterpretation: true)();
+         }
+         private static BucketId GetBucketId(string httpMethod, BucketIds ids, Expression<Func<string>> endpointExpr, string callingMethod)
+         {
+-- 
+2.47.3
+
